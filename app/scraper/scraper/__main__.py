@@ -5,7 +5,7 @@
     python -m scraper archive  [SOURCE ...] [--discover] [--list] [--limit N]
     python -m scraper message  ID_OR_URL [ID_OR_URL ...]
     python -m scraper reindex  [MESSAGE_ID ...] [--limit N] [--dry-run]
-    python -m scraper summary  [--dry-run] [--no-sync]
+    python -m scraper summary  [--dry-run] [--no-sync] [--categories]
     python -m scraper serve    [--host 0.0.0.0] [--port 8080]
 
 `all` is the one-command mode: it unions the live feeds with every archive PDF
@@ -27,10 +27,11 @@ re-scraping; `--reindex` on the scrape modes does the same for each message
 right after it is uploaded. Both need KNOWLEDGE_BASE_ID and KB_DATA_SOURCE_ID.
 
 `summary` rebuilds the collection summary: statistics documents (message counts
-by date, country and attachments) computed from every stored message and
-written under SUMMARY_PREFIX for the summary Knowledge Base. The scrape modes
-refresh it automatically after a run that uploaded messages, when
-SUMMARY_PREFIX is set (skip with --no-summary).
+by date, country, attachments and kind of message) computed from every stored
+message and written under SUMMARY_PREFIX for the summary Knowledge Base. The
+scrape modes refresh it automatically after a run that uploaded messages, when
+SUMMARY_PREFIX is set (skip with --no-summary). `summary --categories` prints
+the kind of every stored message (scraper/categories.py) and writes nothing.
 """
 
 import argparse
@@ -147,6 +148,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_summary.add_argument("--summary-prefix", default=None, help="override SUMMARY_PREFIX")
     p_summary.add_argument("--no-sync", action="store_true",
                            help="write the documents but do not sync the summary Knowledge Base")
+    p_summary.add_argument("--categories", action="store_true",
+                           help="print the kind of every stored message (scraper/categories.py); write nothing")
 
     p_serve = sub.add_parser(
         "serve",
@@ -370,7 +373,10 @@ def _refresh_summary_after_run(settings: Settings) -> int:
 
 def run_summary(args, settings: Settings) -> int:
     """`summary` mode: rebuild the statistics documents from every stored message."""
-    from .summary import refresh_summary
+    from .summary import print_categories, refresh_summary
+
+    if args.categories:
+        return 0 if print_categories(settings, dry_run=args.dry_run, output_dir=args.output_dir) else 1
 
     result = refresh_summary(
         settings,

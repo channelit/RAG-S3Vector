@@ -1,6 +1,6 @@
 # CSMS Scraper
 
-Containerized batch app that downloads CBP **Cargo Systems Messaging Service (CSMS)** messages — current and historical — and uploads them to S3 **one message at a time** (local files are deleted right after each upload), formatted for an **AWS Bedrock Knowledge Base** S3 data source with `.metadata.json` sidecars. After a run that uploaded messages it syncs that Knowledge Base, so the new messages are indexed without a separate step, and rebuilds the **collection summary**: a few statistics documents (message counts by date, country and attachments) for a second Knowledge Base, so that "how many messages…" questions have an exact answer to retrieve.
+Containerized batch app that downloads CBP **Cargo Systems Messaging Service (CSMS)** messages — current and historical — and uploads them to S3 **one message at a time** (local files are deleted right after each upload), formatted for an **AWS Bedrock Knowledge Base** S3 data source with `.metadata.json` sidecars. After a run that uploaded messages it syncs that Knowledge Base, so the new messages are indexed without a separate step, and rebuilds the **collection summary**: statistics documents (message counts by date, country, attachments and kind of message) for a second Knowledge Base, so that "how many messages…" and "when was the last outage?" questions have an exact answer to retrieve.
 
 ## Sources (verified August 2026)
 
@@ -80,15 +80,33 @@ Attachment (PDF under a parent message) — carries the **parent message's metad
 A vector search only sees the few chunks it retrieves, so it cannot count messages. `scraper/summary.py` pre-computes the counts instead. It reads every stored message (the main `.txt` document and its sidecar) and writes these documents under `SUMMARY_PREFIX`, each with a small sidecar (`doc_type: csms_summary`):
 
 ```
-csms-summary/1/csms-summary-overview.md     # totals, dates covered, per year, top 20 countries, 10 most recent messages
-csms-summary/1/csms-summary-year-2026.md    # one per year: per month, and countries mentioned that year
-csms-summary/1/csms-summary-countries.md    # every country or region, all years
+csms-summary/1/csms-summary-overview.md                # totals, dates covered, per year, top 20 countries, 10 most recent messages
+csms-summary/1/csms-summary-year-2026.md               # one per year: per month, since each month, and countries mentioned that year
+csms-summary/1/csms-summary-countries.md               # every country or region, all years
+csms-summary/1/csms-summary-categories.md              # every kind of message: count, first and latest message
+csms-summary/1/csms-summary-category-outages.md        # one per kind: per year, per month, since each month, the most recent messages
 ```
 
 - **Every number is computed by code** from what is stored. The documents also say what they do not contain: counts by topic ("how many messages about X"), counts for a country within one month, and combined counts for several countries (one message can mention several, so those counts overlap).
 - **One document is one chunk.** The summary Knowledge Base's data source uses `NONE` chunking, so each file is written to be retrieved whole and is kept under 12,000 characters.
 - **Countries are detected again from the stored text**, not read from the sidecar, because the sidecar's `related_countries` list is trimmed to fit 1 KB. Attachments are the files stored under each message's `attachments/`. Dates are the sidecar's UTC `sent_date`.
 - **It is rebuilt from scratch each time** (S3 is the only state) and documents from earlier runs that are no longer produced are deleted. An empty listing never overwrites an existing summary.
+
+### Kinds of message
+
+`scraper/categories.py` lists 13 kinds of message (system outages, slowdowns and processing problems, maintenance, Harmonized System Updates, quota bulletins, tariff and duty actions, refunds, forced labor, partner government agencies, technical documents and error codes, ACE deployments, webinars and events, customs brokers). Each kind has an include and an exclude regular expression that is matched against the **subject line**: CBP writes subjects to fixed patterns ("ACE Unplanned Outage", "Resolved – …", "Harmonized System Update (HSU) 2627"), so code assigns the kind and no model is involved. A message can be of several kinds or of none (30 of 410 on 2026-12-07, mostly one-off subjects such as the Jones Act waiver series). The documents say that kinds come from the subject line and that any other topic is not counted.
+
+- **Each kind has its own document** with its count, its first and latest message, a per-year table, a per-month table that lists every month from the collection's first message to its latest (0 included, so the model never fills a gap from another table), one "since" line per month, and its most recent messages (up to 30, fewer if the document would pass 12,000 characters).
+- **"Since <month>" is computed, not added up by the model.** Each "since" line reads, for example, "System slowdowns, delays and processing problems since September 2026: 3 messages, 2 separate problems first reported", and counts from the first day of that month to the latest message in the collection. The year documents have the same lines for all messages ("All messages since September 2026: 109"). Asked "has ACE had any slowdowns since September?" with only the month table, Nova Pro read the September row (0) and answered "no". When the same numbers were extra columns in that table, it still read the month's own column. As one line per month, worded like the question, it answered the slowdown question correctly. Through the deployed flow on 2026-12-07 it got 8 of 12 "since"/"after" test questions right. "After <month>" is the weak spot (it often takes that month's own line), and adding "(after August 2026)" to the September line made it worse, because "since August" then matched two lines.
+- **Outages and other system problems are grouped into separate problems.** One problem has several notices: the report, updates (`UPDATE:`), and a resolution (`Resolved –`, `RESOLVED:`, `… Completed`). A follow-up joins the latest earlier problem whose first subject has at least half the same words, once those status words are removed, within 30 days; otherwise it starts a new problem. So "how many outages" is answered with problems (3 on 2026-12-07), not notices (5), and "when was the last outage" with the first report and the resolution.
+- **Check the rules after changing them** against everything stored. This prints every kind with its messages and writes nothing:
+
+```bash
+python -m scraper summary --categories             # from S3
+python -m scraper summary --categories --dry-run   # from ./out
+```
+
+A new kind is one entry in `categories.py`. It adds a document, so raise `flow.routes.statistics.num_results` in `iac/config/common.yml` if the count of summary documents (3 + one per year + one per kind) would pass it, and add the kind to that route's description so the classifier sends its questions there.
 
 When it runs:
 
@@ -97,6 +115,7 @@ When it runs:
 | `all` / `current` / `archive` / `message` uploaded at least one message, and `SUMMARY_PREFIX` is set | summary rebuilt after the run (`--no-summary` skips it) |
 | `python -m scraper summary` | rebuilt on demand (`--no-sync` writes the documents without syncing the Knowledge Base) |
 | `python -m scraper summary --dry-run -o out` | no AWS: reads the messages kept in `out/` and writes `out/csms-summary/` |
+| `python -m scraper summary --categories` | prints the kind of every stored message; writes nothing |
 
 With `SUMMARY_KNOWLEDGE_BASE_ID` and `SUMMARY_KB_DATA_SOURCE_ID` set, the scraper then runs an ingestion job on the summary data source and waits for it (the caller needs `bedrock:StartIngestionJob` and `bedrock:GetIngestionJob`). Without them it only writes the documents. `SUMMARY_PREFIX` must not overlap `S3_PREFIX`; the scraper refuses to run the summary if it does.
 

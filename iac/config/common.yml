@@ -56,11 +56,12 @@ flow:
     messages:
       knowledge_base: primary             # the knowledge_base section above
       description: >-
-        What CSMS messages say: guidance, announcements, system outages and
-        maintenance, ACE and filing changes, tariffs, duties, quotas, deadlines,
-        or the content of a particular message or attachment. This includes
-        figures stated inside a message, such as how many countries, products
-        or days a measure covers.
+        What CSMS messages say: guidance, announcements, what happened during
+        an outage or what a maintenance notice announces, ACE and filing
+        changes, tariffs, duties, quotas, deadlines, or the content of a
+        particular message or attachment. This includes figures stated inside
+        a message, such as how many countries, products or days a measure
+        covers.
       num_results: 8
     # Named "statistics", not "summary": with a route called summary the
     # classifier also sent "give me a summary of ..." requests here.
@@ -69,13 +70,24 @@ flow:
       description: >-
         Statistics about the collection of messages as a whole, not what any
         message says: how many messages there are (in total, in a year or month,
-        mentioning a country, or with attachments), which dates the collection
-        covers, and which messages are the latest or most recent ones. Use it
-        for every question that counts messages, and for questions that ask for
-        the latest, newest or most recent messages without naming a topic.
-      # At least the number of summary documents (2 + one per year of messages),
-      # so the model always sees all of them. Maximum 100.
-      num_results: 30
+        mentioning a country, with attachments, or of one kind), which dates the
+        collection covers, and which messages are the latest or most recent ones.
+        The kinds are system outages, slowdowns and processing problems,
+        maintenance, Harmonized System Updates, quota bulletins, tariff and duty
+        actions, refunds, forced labor, partner government agencies, technical
+        documents and error codes, ACE deployments, webinars and events, and
+        customs brokers. Use it for every question that counts messages, for
+        questions that ask for the latest, newest or most recent messages
+        without naming a topic, and for questions that ask when the last,
+        latest or first message of one of these kinds was sent, such as "when
+        was the last outage?" or "when was the last maintenance announced?",
+        and for questions that ask only whether there were any messages of
+        one of these kinds in a period, such as "has ACE had any slowdowns
+        since September?".
+      # At least the number of summary documents, so the model always sees all
+      # of them: 3 + one per year of messages + one per kind of message (13 in
+      # app/scraper/scraper/categories.py). Maximum 100.
+      num_results: 40
       prompt_file: "prompts/summary-answer.txt"
 
 fargate:
