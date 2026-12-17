@@ -3,22 +3,27 @@
 A vector search only sees the few chunks it retrieves, so it cannot answer
 "how many CSMS messages are there?" — the model would count what it was shown.
 This module pre-computes those answers. It reads every message the scraper has
-stored, counts them by sent date, by country mentioned and by attachments, and
-writes the results as a few small Markdown documents (each with a
+stored, counts them by sent date, by country mentioned, by attachments and by
+kind of message (categories.py: outages, maintenance, quota bulletins, ...),
+and writes the results as small Markdown documents (each with a
 .metadata.json sidecar) under their own prefix, where a dedicated Knowledge
 Base indexes them:
 
-    <SUMMARY_PREFIX>csms-summary-overview.md     totals, per year, top countries, latest messages
-    <SUMMARY_PREFIX>csms-summary-year-2026.md    one per year: per month, countries that year
-    <SUMMARY_PREFIX>csms-summary-countries.md    every country, all years
+    <SUMMARY_PREFIX>csms-summary-overview.md            totals, per year, top countries, latest messages
+    <SUMMARY_PREFIX>csms-summary-year-2026.md           one per year: per month, since each month, countries
+    <SUMMARY_PREFIX>csms-summary-countries.md           every country, all years
+    <SUMMARY_PREFIX>csms-summary-categories.md          every kind: count, first and latest message
+    <SUMMARY_PREFIX>csms-summary-category-outages.md    one per kind: per year and month, since each month, latest
 
 Rules the documents follow:
   * Every number is computed here; nothing asks a model to count.
   * Each document is one self-contained chunk (the Knowledge Base data source
     uses NONE chunking), so it says what it covers and when it was computed,
     and stays under MAX_DOC_CHARS.
-  * Topic counts ("how many messages about X") are not pre-computed, and the
-    overview says so, so that an answer states this instead of guessing.
+  * Kinds are the fixed list in categories.py, read from the subject line.
+    Counts for any other topic ("how many messages about X") are not
+    pre-computed, and the documents say so, so that an answer states this
+    instead of guessing.
 
 The summary is rebuilt from scratch from what is stored (S3, or the --dry-run
 output directory): like the rest of the scraper it keeps no local state.
@@ -34,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 
+from .categories import CATEGORIES, Category, categorize, notice_status
 from .config import Settings
 from .countries import detect_countries
 from .kb_index import SIDECAR_SUFFIX, sync_knowledge_base
@@ -50,6 +56,10 @@ DOC_NAME_PREFIX = "csms-summary-"
 MAX_DOC_CHARS = 12_000
 TOP_COUNTRIES = 20
 RECENT_MESSAGES = 10
+# Messages listed in a kind's document, newest first; fewer when the document
+# would pass MAX_DOC_CHARS. Its counts always cover every message of the kind.
+CATEGORY_LIST_MAX = 30
+CATEGORY_LIST_MIN = 10
 
 _READ_WORKERS = 16
 _SUBJECT_DISPLAY_MAX = 160
@@ -153,6 +163,7 @@ class MessageRecord:
     timestamp: int | None       # Unix seconds from the sidecar, orders same-day messages
     countries: list[str]
     attachments: int            # attachment files stored for this message
+    categories: list[str] = field(default_factory=list)   # categories.py keys, from the subject
 
 
 def _sidecar_attributes(store, key: str) -> dict:
@@ -217,13 +228,15 @@ def load_messages(store, prefix: str) -> list[MessageRecord]:
             logger.warning("No sidecar for %s — counted as undated", store.describe(doc_key))
             attributes = {}
         sent_date, timestamp = _sent(attributes)
+        subject = subject or str(attributes.get("subject", ""))
         return MessageRecord(
             message_id=message_id,
-            subject=subject or str(attributes.get("subject", "")),
+            subject=subject,
             sent_date=sent_date,
             timestamp=timestamp,
             countries=detect_countries(subject, body),
             attachments=attachments[message_id],
+            categories=categorize(subject),
         )
 
     logger.info("Reading %d stored message(s) under %s", len(message_ids), store.describe(prefix))
@@ -259,6 +272,11 @@ class CollectionStats:
     countries: Counter = field(default_factory=Counter)
     countries_by_year: dict[int, Counter] = field(default_factory=dict)
     dated: list[MessageRecord] = field(default_factory=list)   # oldest first
+    # Every kind in categories.py, with its messages (dated ones oldest first,
+    # like `dated`), including kinds that have none.
+    by_category: dict[str, list[MessageRecord]] = field(default_factory=dict)
+    undated_by_category: Counter = field(default_factory=Counter)
+    uncategorized: int = 0
 
     @property
     def earliest(self) -> MessageRecord | None:
@@ -274,9 +292,16 @@ class CollectionStats:
 
 
 def compute_stats(records: list[MessageRecord], generated: date) -> CollectionStats:
-    stats = CollectionStats(generated=generated)
+    stats = CollectionStats(generated=generated, by_category={c.key: [] for c in CATEGORIES})
     for record in records:
         stats.total.add(record)
+        if not record.categories:
+            stats.uncategorized += 1
+        for key in record.categories:
+            if record.sent_date is None:
+                stats.undated_by_category[key] += 1
+            else:
+                stats.by_category[key].append(record)
         mentioned = set(record.countries)
         if mentioned:
             stats.with_countries += 1
@@ -289,7 +314,10 @@ def compute_stats(records: list[MessageRecord], generated: date) -> CollectionSt
         stats.by_month.setdefault((year, month), Tally()).add(record)
         stats.countries_by_year.setdefault(year, Counter()).update(mentioned)
         stats.dated.append(record)
-    stats.dated.sort(key=lambda r: (r.sent_date, r.timestamp or 0, r.message_id))
+    order = lambda r: (r.sent_date, r.timestamp or 0, r.message_id)  # noqa: E731
+    stats.dated.sort(key=order)
+    for messages in stats.by_category.values():
+        messages.sort(key=order)
     return stats
 
 
@@ -306,6 +334,10 @@ class SummaryDoc:
 
 def _n(value: int) -> str:
     return f"{value:,}"
+
+
+def _count(value: int, noun: str) -> str:
+    return f"{_n(value)} {noun}" + ("" if value == 1 else "s")
 
 
 def _cell(text: str) -> str:
@@ -427,9 +459,12 @@ def _overview(stats: CollectionStats) -> SummaryDoc:
         "## What these statistics do not cover",
         "",
         (
-            "They count messages by sent date, by country or region mentioned, and by attachments. They do "
-            "not count messages by topic or subject matter (for example ACE outages or a particular tariff "
-            'action), so a question such as "how many messages are about X" cannot be answered from them.'
+            "They count messages by sent date, by country or region mentioned, by attachments, and by kind "
+            f"of message for a fixed list of {len(CATEGORIES)} kinds (system outages, maintenance, quota "
+            "bulletins and others: see the statistics document for kinds of messages). They do not count "
+            "messages by any other topic or subject matter (for example a particular tariff action or "
+            'product), so a question such as "how many messages are about X" for another topic cannot be '
+            "answered from them."
         ),
     ]
     return SummaryDoc(
@@ -464,14 +499,21 @@ def _year(stats: CollectionStats, year: int) -> SummaryDoc:
         f"## CSMS messages per month in {year}",
         "",
     ]
+    all_months = sorted(stats.by_month)
+    since = _since_each_month(Counter({ym: t.messages for ym, t in stats.by_month.items()}), all_months)
     lines += _table(
         ["Month", *_TALLY_HEADER],
-        [
-            _tally_row(f"{calendar.month_name[m]} {year} ({year}-{m:02d})", stats.by_month[(year, m)])
-            for m in months
-        ],
+        [_tally_row(_month_label(year, m), stats.by_month[(year, m)]) for m in months],
     )
-    lines += ["", f"Months of {year} that are not listed have no messages in this collection."]
+    lines += [
+        "",
+        f"Months of {year} that are not listed have no messages in this collection.",
+        "",
+        "## All CSMS messages since the start of each month",
+        "",
+    ]
+    lines += [f"- All messages since {calendar.month_name[m]} {year}: {_n(since[(year, m)])}" for m in months]
+    lines += ["", _since_note(stats)]
 
     counts = stats.countries_by_year.get(year)
     lines += ["", f"## Countries and regions mentioned in {year} messages", ""]
@@ -525,8 +567,322 @@ def _countries(stats: CollectionStats) -> SummaryDoc:
     )
 
 
+_KIND_RULE = (
+    "A message's kind is read from the wording of its subject line by fixed rules, not decided by reading "
+    "the whole message, so a message whose subject does not use the usual wording is not counted. One "
+    "message can be of several kinds, or of none."
+)
+
+
+def _category_doc_name(category: Category) -> str:
+    return f"{DOC_NAME_PREFIX}category-{category.key}.md"
+
+
+def _categories(stats: CollectionStats) -> SummaryDoc:
+    lines = [
+        "# CSMS messages by kind: outages, maintenance, quota bulletins and other kinds",
+        "",
+        (
+            "This document gives, for each kind of CBP Cargo Systems Messaging Service (CSMS) message, how many "
+            "messages of that kind this assistant's collection holds and when the first and the latest one "
+            "were sent. The kinds are: " + "; ".join(c.name for c in CATEGORIES) + "."
+        ),
+        "",
+        _scope(stats),
+        "",
+        _KIND_RULE,
+        "",
+        "## Messages of each kind",
+        "",
+    ]
+    rows = []
+    for category in CATEGORIES:
+        messages = stats.by_category[category.key]
+        count = len(messages) + stats.undated_by_category[category.key]
+        if messages:
+            first, latest = messages[0], messages[-1]
+            rows.append([
+                category.name, _n(count), first.sent_date.isoformat(), latest.sent_date.isoformat(),
+                f"CSMS # {latest.message_id}: {_short(latest.subject)}",
+            ])
+        else:
+            rows.append([category.name, _n(count), "-", "-", "-"])
+    lines += _table(["Kind of message", "Messages", "First sent", "Latest sent", "Latest message"], rows)
+    lines += [
+        "",
+        (
+            f"Messages that are of none of these kinds: {_n(stats.uncategorized)} of "
+            f"{_n(stats.total.messages)}. Because one message can be of several kinds, the counts for "
+            "different kinds overlap and cannot be added together."
+        ),
+    ]
+    for category in CATEGORIES:
+        if category.incident and stats.by_category[category.key]:
+            problems = len(group_incidents(stats.by_category[category.key]))
+            lines.append(
+                f"- {category.name}: the {_n(len(stats.by_category[category.key]))} messages are notices about "
+                f"{_n(problems)} separate problems (a report, its updates and its resolution are one problem)."
+            )
+    lines += [
+        "",
+        "## What each kind covers",
+        "",
+    ]
+    lines += [f"- {c.name}: {c.covers}." for c in CATEGORIES]
+    lines += [
+        "",
+        (
+            "Counts per year and per month, and the most recent messages of each kind, are in the statistics "
+            "document for that kind. Messages about any other topic (for example drawback, a particular "
+            "product, or the Jones Act) are not counted, so how many there are is not available here. It is "
+            "not zero: those messages exist but are not counted by these statistics."
+        ),
+    ]
+    return SummaryDoc(
+        filename=f"{DOC_NAME_PREFIX}categories.md",
+        text="\n".join(lines) + "\n",
+        attributes={"summary_kind": "categories", "message_count": stats.total.messages},
+    )
+
+
+# Notices about one system problem: a report, updates, and a notice that it was
+# resolved. A follow-up joins the latest earlier problem whose first subject has
+# mostly the same words, once the status words are removed, within this window.
+INCIDENT_WINDOW_DAYS = 30
+_INCIDENT_SIMILARITY = 0.5
+_STATUS_WORDS_RE = re.compile(r"^\W*(?:resolved|updated?|reminder)\b\W*|\bcompleted\W*$", re.IGNORECASE)
+
+
+def _subject_words(subject: str) -> frozenset[str]:
+    return frozenset(re.findall(r"[a-z0-9]+", _STATUS_WORDS_RE.sub(" ", subject).lower()))
+
+
+@dataclass
+class Incident:
+    notices: list[MessageRecord]   # oldest first
+
+    @property
+    def first(self) -> MessageRecord:
+        return self.notices[0]
+
+    @property
+    def resolved(self) -> MessageRecord | None:
+        done = [r for r in self.notices if notice_status(r.subject) == "resolved"]
+        return done[-1] if done else None
+
+
+def group_incidents(messages: list[MessageRecord]) -> list[Incident]:
+    """Group dated notices (oldest first) into separate problems, oldest first.
+    A first report always starts a new problem; an update or a resolution joins
+    the most recent matching problem, or starts one when its report is not in
+    the collection."""
+    incidents: list[Incident] = []
+    for record in messages:
+        words = _subject_words(record.subject)
+        match = None
+        if notice_status(record.subject) != "reported":
+            for incident in reversed(incidents):
+                if (record.sent_date - incident.notices[-1].sent_date).days > INCIDENT_WINDOW_DAYS:
+                    break
+                first_words = _subject_words(incident.first.subject)
+                union = words | first_words
+                if union and len(words & first_words) / len(union) >= _INCIDENT_SIMILARITY:
+                    match = incident
+                    break
+        if match:
+            match.notices.append(record)
+        else:
+            incidents.append(Incident([record]))
+    return incidents
+
+
+def _months_between(first: date, last: date) -> list[tuple[int, int]]:
+    months, (y, m) = [], (first.year, first.month)
+    while (y, m) <= (last.year, last.month):
+        months.append((y, m))
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    return months
+
+
+def _month_label(year: int, month: int) -> str:
+    return f"{calendar.month_name[month]} {year} ({year}-{month:02d})"
+
+
+def _since_each_month(counts: Counter, months: list[tuple[int, int]]) -> dict[tuple[int, int], int]:
+    """For each month, the count from that month to the last one, so that "since
+    September" is one line to copy rather than months a model has to add up. Nova
+    Pro read only the September row of the month table and answered "no" when
+    October had problems; given these counts as extra table columns, it still
+    read the month's own column. Written as one line per month, worded like the
+    question, it has a single number to take. Don't add "(after August 2026)" to
+    the September line: tried on 2026-12-07, it made "since August" match the
+    September line too, and Nova Pro went from 9 to 7 of 12 test questions."""
+    since, running = {}, 0
+    for month in reversed(months):
+        running += counts[month]
+        since[month] = running
+    return since
+
+
+def _since_note(stats: CollectionStats) -> str:
+    return (
+        "Each line counts from the first day of that month to the latest message in the collection, sent "
+        f"{stats.latest.sent_date.isoformat()}, later months and years included. For a question such as "
+        '"since September" or "from September on", give the numbers on the line for that month.'
+    )
+
+
+def _category(stats: CollectionStats, category: Category) -> SummaryDoc:
+    messages = stats.by_category[category.key]
+    undated = stats.undated_by_category[category.key]
+    count = len(messages) + undated
+    kind = category.name
+    head = [
+        f"# CSMS messages of one kind: {kind}",
+        "",
+        (
+            "This document is about one kind of CBP Cargo Systems Messaging Service (CSMS) message, "
+            f"{kind}: {category.covers}. It gives how many messages of this kind this assistant's "
+            "collection holds, when the first and the latest were sent, how many were sent each year and "
+            "month, and the most recent ones."
+        ),
+        "",
+        _scope(stats),
+        "",
+        _KIND_RULE,
+        "",
+        "## Totals",
+        "",
+        f"- Messages of this kind ({kind}) in the collection: {_n(count)}",
+    ]
+    if undated:
+        head.append(f"- Of these, with no recorded sent date: {_n(undated)} (in no year or month below)")
+    if not messages:
+        head += ["", f"No dated message in this collection is of this kind ({kind})."]
+        return SummaryDoc(
+            filename=_category_doc_name(category),
+            text="\n".join(head) + "\n",
+            attributes={"summary_kind": "category", "category": category.key, "message_count": count},
+        )
+
+    first, latest = messages[0], messages[-1]
+    head += [
+        f"- First message of this kind: {_describe(first)}",
+        f"- Latest message of this kind: {_describe(latest)}",
+    ]
+    incidents = group_incidents(messages) if category.incident else []
+    if incidents:
+        last = incidents[-1]
+        resolved = last.resolved
+        head += [
+            (
+                f"- Separate problems: {_n(len(incidents))}. One problem usually has several notices (the first "
+                "report, updates, and a notice that it was resolved or completed), so this is the number to "
+                f"give for how many problems of this kind there were, not the {_n(len(messages))} messages."
+            ),
+            f"- Latest problem: first notice {_describe(last.first)}",
+            (
+                f"- Latest problem resolved: {_describe(resolved)}" if resolved
+                else "- Latest problem resolved: no notice in this collection says that it was resolved"
+            ),
+        ]
+
+    years = Counter(r.sent_date.year for r in messages)
+    months = Counter((r.sent_date.year, r.sent_date.month) for r in messages)
+    problem_years = Counter(i.first.sent_date.year for i in incidents)
+    problem_months = Counter((i.first.sent_date.year, i.first.sent_date.month) for i in incidents)
+    count_header = [f"{kind} messages"] + ([f"{kind}: separate problems"] if incidents else [])
+
+    def counts(year_or_month, problems) -> list[str]:
+        return [_n(year_or_month)] + ([_n(problems)] if incidents else [])
+
+    # From the collection's first month, not this kind's: "since January" must
+    # find its row even when the first message of this kind came later.
+    all_months = _months_between(stats.earliest.sent_date, stats.latest.sent_date)
+    since = _since_each_month(months, all_months)
+    problems_since = _since_each_month(problem_months, all_months)
+
+    def since_line(y: int, m: int) -> str:
+        line = f"- {kind} since {calendar.month_name[m]} {y}: {_count(since[(y, m)], 'message')}"
+        if incidents:
+            line += f", {_count(problems_since[(y, m)], 'separate problem')} first reported"
+        return line
+
+    def body(month_limit: int | None) -> list[str]:
+        shown = all_months if month_limit is None else all_months[-month_limit:]
+        lines = ["", f"## {kind}: messages per year", ""]
+        lines += _table(["Year", *count_header], [[str(y), *counts(years[y], problem_years[y])] for y in sorted(years)])
+        lines += ["", f"## {kind}: messages per month", ""]
+        lines += _table(
+            ["Month", *count_header],
+            [[_month_label(y, m), *counts(months[(y, m)], problem_months[(y, m)])] for (y, m) in shown],
+        )
+        note = (
+            "Every month from the first message in the collection to the latest one is listed, with 0 for "
+            "months that have no message of this kind. Years that are not listed have no message of this kind."
+        )
+        if len(shown) < len(all_months):
+            y, m = shown[0]
+            note = (
+                f"Months before {_month_label(y, m)} are not listed here; the counts per year above include them. "
+                f"Months that are listed show 0 when they have no message of this kind."
+            )
+        lines += ["", note, "", f"## {kind}: messages since the start of each month", ""]
+        lines += [since_line(y, m) for (y, m) in shown]
+        return lines + ["", _since_note(stats)]
+
+    def listing(limit: int) -> list[str]:
+        if incidents:
+            recent = incidents[::-1][:limit]
+            title = (
+                f"## All {len(recent)} separate problems ({kind}), newest first" if len(recent) == len(incidents)
+                else f"## The {len(recent)} most recent of {_n(len(incidents))} separate problems ({kind}), newest first"
+            )
+            rows = [
+                [
+                    i.first.sent_date.isoformat(),
+                    i.resolved.sent_date.isoformat() if i.resolved else "no notice",
+                    ", ".join(r.message_id for r in i.notices),
+                    _short(i.first.subject),
+                ]
+                for i in recent
+            ]
+            return ["", title, ""] + _table(["First notice", "Resolved", "CSMS # of its notices", "Subject of the first notice"], rows)
+        recent = messages[::-1][:limit]
+        title = (
+            f"## All {len(recent)} messages of this kind ({kind}), newest first" if len(recent) == len(messages)
+            else f"## The {len(recent)} most recent of the {_n(len(messages))} messages of this kind ({kind}), newest first"
+        )
+        rows = [[r.sent_date.isoformat(), r.message_id, _short(r.subject)] for r in recent]
+        return ["", title, ""] + _table(["Sent", "CSMS #", "Subject"], rows)
+
+    def size(parts: list[list[str]]) -> int:
+        return len("\n".join(line for part in parts for line in part)) + 1
+
+    # Shorten the list first, then the month table, until the document fits.
+    limit, month_limit = CATEGORY_LIST_MAX, None
+    while size([head, body(month_limit), listing(limit)]) > MAX_DOC_CHARS:
+        if limit > CATEGORY_LIST_MIN:
+            limit -= 5
+        elif month_limit is None or month_limit > 12:
+            month_limit = 36 if month_limit is None else month_limit - 12
+        else:
+            break   # build_documents reports the oversize document
+    return SummaryDoc(
+        filename=_category_doc_name(category),
+        text="\n".join(head + body(month_limit) + listing(limit)) + "\n",
+        attributes={"summary_kind": "category", "category": category.key, "message_count": count},
+    )
+
+
 def build_documents(stats: CollectionStats) -> list[SummaryDoc]:
-    docs = [_overview(stats), *(_year(stats, year) for year in sorted(stats.by_year)), _countries(stats)]
+    docs = [
+        _overview(stats),
+        *(_year(stats, year) for year in sorted(stats.by_year)),
+        _countries(stats),
+        _categories(stats),
+        *(_category(stats, category) for category in CATEGORIES),
+    ]
     for doc in docs:
         doc.attributes = {
             "doc_type": "csms_summary",
@@ -599,6 +955,38 @@ class SummaryResult:
         )
 
 
+def _message_store(settings: Settings, dry_run: bool, output_dir: str):
+    """Where the stored messages are, and their prefix."""
+    if dry_run:
+        return LocalStore(output_dir), ""
+    return S3Store(settings.s3_bucket), settings.s3_prefix
+
+
+def print_categories(settings: Settings, dry_run: bool = False, output_dir: str = "out") -> int:
+    """Print every kind with its messages, then the messages of no kind, to
+    check the rules in categories.py against what is stored. Writes nothing.
+    Returns the number of messages read."""
+    store, prefix = _message_store(settings, dry_run, output_dir)
+    records = load_messages(store, prefix)
+    order = lambda r: (r.sent_date or date.min, r.timestamp or 0, r.message_id)  # noqa: E731
+    records.sort(key=order)
+
+    def line(r: MessageRecord, status: str = "") -> str:
+        sent = r.sent_date.isoformat() if r.sent_date else "undated   "
+        return f"  {sent}  {r.message_id:>10}  {status + '  ' if status else ''}{r.subject}"
+
+    for category in CATEGORIES:
+        members = [r for r in records if category.key in r.categories]
+        print(f"\n== {category.key}: {category.name} ({len(members)})")
+        for r in members:
+            print(line(r, f"{notice_status(r.subject):<8}" if category.incident else ""))
+    others = [r for r in records if not r.categories]
+    print(f"\n== none of these kinds ({len(others)})")
+    for r in others:
+        print(line(r))
+    return len(records)
+
+
 def refresh_summary(
     settings: Settings,
     dry_run: bool = False,
@@ -612,13 +1000,11 @@ def refresh_summary(
     and write the summary next to them; no AWS.
     """
     if dry_run:
-        store = LocalStore(output_dir)
-        message_prefix = ""
         summary_prefix = settings.summary_prefix or DEFAULT_SUMMARY_DIR
     else:
         check_prefixes(settings.s3_prefix, settings.summary_prefix)
-        store = S3Store(settings.s3_bucket)
-        message_prefix, summary_prefix = settings.s3_prefix, settings.summary_prefix
+        summary_prefix = settings.summary_prefix
+    store, message_prefix = _message_store(settings, dry_run, output_dir)
 
     records = load_messages(store, message_prefix)
     if not records:

@@ -122,7 +122,9 @@ _RAW: list[tuple[str, str | None, str | None]] = [
 _COMPILED: list[tuple[str, re.Pattern | None, re.Pattern | None]] = [
     (
         name,
-        re.compile(rf"\b(?:{ci})\b", re.IGNORECASE) if ci else None,
+        # Leading boundary only: most patterns are stems ("canad" for Canada and
+        # Canadian); those that must end at a word boundary say so themselves.
+        re.compile(rf"\b(?:{ci})", re.IGNORECASE) if ci else None,
         re.compile(cs) if cs else None,
     )
     for name, ci, cs in _RAW
